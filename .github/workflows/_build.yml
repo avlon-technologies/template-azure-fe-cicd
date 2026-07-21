@@ -1,0 +1,267 @@
+name: Build
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: >
+          Build label stamped into dist/build-info.js. Milestone callers pass
+          their commit-derived label here. Defaults to YYYYMMDD.run_number
+          when omitted (PR validation builds, which are never deployed).
+        type: string
+        required: false
+        default: ''
+      artifact-name:
+        description: >
+          Name for the uploaded dist artifact. Promotable builds use a
+          commit-keyed name (webapp-<sha>) so later stg/prod deploys can find
+          them.
+        type: string
+        required: false
+        default: 'webapp-dist'
+      retention-days:
+        description: Artifact retention (promotable builds keep 90 days)
+        type: number
+        required: false
+        default: 1
+      attest:
+        description: >
+          Sign a build-provenance attestation for the artifact manifest and
+          generate an SBOM. Every deployable build sets this (entry
+          workflows); PR validation builds don't — attesting needs
+          id-token/attestations permissions that fork PRs cannot be
+          granted. _deploy.yml refuses artifacts without an attested
+          manifest.
+        type: boolean
+        required: false
+        default: false
+      node-version:
+        description: Node major to build with (keep in step with package.json engines)
+        type: string
+        required: false
+        default: '22.x'
+      pnpm-version:
+        description: >
+          Exact pnpm version, installed via npm rather than a third-party
+          setup action — one less action in the trusted path, and the version
+          is pinned in plain sight.
+        type: string
+        required: false
+        default: '11.0.8'
+    secrets:
+      npm-token:
+        description: >
+          Optional read:packages token for a private npm registry (e.g. a
+          design system on GitHub Packages). Written to the runner's
+          ~/.npmrc before install. Unset for repos with only public
+          dependencies.
+        required: false
+    outputs:
+      build-label:
+        description: Resolved build label stamped into the artifact and asserted by smoke tests
+        value: ${{ jobs.build.outputs.build-label }}
+
+jobs:
+  build:
+    name: Build & Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      build-label: ${{ steps.set-label.outputs.value }}
+    # No permissions block: the job inherits exactly what the caller grants
+    # (a called workflow can never exceed it). Callers grant contents: read —
+    # plus id-token: write and attestations: write when they set attest: true.
+    # Declaring the union here instead would break fork PRs, which can never
+    # be granted id-token: write.
+
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Set build label
+        id: set-label
+        # Inputs pass via env, never interpolated into the script.
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          if [ -n "$INPUT_VERSION" ]; then
+            echo "value=$INPUT_VERSION" >> "$GITHUB_OUTPUT"
+          else
+            echo "value=$(date +'%Y%m%d').$RUN_NUMBER" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup Node
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: ${{ inputs.node-version }}
+
+      - name: Install pnpm
+        # Pinned exact version via npm instead of a third-party setup action:
+        # this runs before any review gate on the build path, so keeping the
+        # trusted action set small is worth one extra step.
+        env:
+          PNPM_VERSION: ${{ inputs.pnpm-version }}
+        run: |
+          npm install -g "pnpm@$PNPM_VERSION"
+          pnpm --version
+
+      - name: Authenticate to the private npm registry
+        # Written to the user-level ~/.npmrc: recent pnpm ignores credentials
+        # embedded in a committed .npmrc.
+        #
+        # The emptiness test lives in the script rather than in `if:` because
+        # the `secrets` context is not available in a step-level condition —
+        # a `if: secrets.x != ''` there silently evaluates against nothing.
+        env:
+          NPM_TOKEN: ${{ secrets.npm-token }}
+        run: |
+          if [ -z "$NPM_TOKEN" ]; then
+            echo "No npm-token supplied — assuming all dependencies are public."
+            exit 0
+          fi
+          echo "//npm.pkg.github.com/:_authToken=${NPM_TOKEN}" >> ~/.npmrc
+          echo "Registry credentials written to ~/.npmrc."
+
+      - name: Resolve pnpm store path
+        id: store
+        run: echo "path=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache pnpm store
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.store.outputs.path }}
+          key: ${{ runner.os }}-pnpm-${{ hashFiles('**/pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-pnpm-
+
+      - name: Install dependencies
+        # --frozen-lockfile: the committed pnpm-lock.yaml is the dependency
+        # source of truth — a resolution that differs from it (new transitive
+        # version, tampered registry response) fails here instead of silently
+        # entering the artifact. This is the npm equivalent of the source
+        # template's `dotnet restore --locked-mode`. After changing a
+        # dependency, run `pnpm install` locally and commit the lockfile.
+        run: pnpm install --frozen-lockfile
+
+      - name: Lint
+        run: pnpm lint
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Test
+        id: test
+        run: pnpm test
+        continue-on-error: true
+
+      - name: Upload test results
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: test-results-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ./test-results/
+            ./coverage/
+          retention-days: 30
+          if-no-files-found: ignore
+
+      - name: Fail if tests failed
+        if: steps.test.outcome == 'failure'
+        run: |
+          echo "::error::Tests failed — see the Test step above for details."
+          exit 1
+
+      - name: Build
+        # The ONLY build in the entire pipeline. There is no mode/environment
+        # input on purpose: environment-specific values arrive at runtime via
+        # runtime-config.js, so these bytes are what dev, stg, and prod all
+        # receive. See docs/runtime-configuration.md.
+        #
+        # BUILD_LABEL/GIT_* are consumed by scripts/write-build-info.mjs,
+        # which stamps dist/build-info.js before the manifest below is
+        # computed — so the build identity is covered by the checksums and
+        # the attestation.
+        env:
+          BUILD_LABEL: ${{ steps.set-label.outputs.value }}
+          GIT_SHA: ${{ github.sha }}
+          GIT_REF: ${{ github.ref_name }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+        run: pnpm build
+
+      - name: Verify the build is environment-agnostic
+        # A guard against the failure mode this template exists to prevent:
+        # someone reintroduces a build-time environment variable and the same
+        # commit starts producing different bytes per environment. If a value
+        # that belongs in runtime config has been inlined into the bundle, it
+        # shows up here.
+        env:
+          BUILD_LABEL: ${{ steps.set-label.outputs.value }}
+        run: |
+          if [ ! -f dist/runtime-config.js ]; then
+            echo "::error::dist/runtime-config.js is missing — the artifact has no runtime configuration seam, so every environment would serve build-time defaults."
+            exit 1
+          fi
+          if [ ! -f dist/build-info.js ]; then
+            echo "::error::dist/build-info.js is missing — the deploy smoke test has nothing to assert against."
+            exit 1
+          fi
+          if ! grep -qF "$BUILD_LABEL" dist/build-info.js; then
+            echo "::error::dist/build-info.js does not carry the build label '$BUILD_LABEL' — scripts/write-build-info.mjs did not run or did not receive BUILD_LABEL."
+            exit 1
+          fi
+          echo "Artifact carries build label $BUILD_LABEL and a runtime-config seam."
+
+      - name: Write artifact manifest
+        # SHA256SUMS covers every built file and ships inside the artifact.
+        # The attestation below signs the manifest, so verifying the
+        # manifest's attestation + re-hashing the files proves the deployed
+        # bytes are the bytes this workflow built (_deploy.yml does both
+        # before every deploy, via .github/scripts/verify-artifact.sh).
+        run: |
+          cd dist || exit 1
+          find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
+          echo "Manifest covers $(wc -l < SHA256SUMS) files."
+
+      - name: Attest build provenance
+        if: inputs.attest
+        uses: actions/attest-build-provenance@0f67c3f4856b2e3261c31976d6725780e5e4c373 # v4.1.1
+        with:
+          subject-path: dist/SHA256SUMS
+
+      - name: Generate SBOM
+        # Software bill of materials for the built output, uploaded as a
+        # companion artifact (<artifact-name>.sbom). Deployable builds only —
+        # PR builds are throwaway.
+        if: inputs.attest
+        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0.24.0
+        with:
+          path: .
+          format: spdx-json
+          artifact-name: ${{ inputs.artifact-name }}.sbom.spdx.json
+          upload-artifact-retention: ${{ inputs.retention-days }}
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ inputs.artifact-name }}
+          path: ./dist
+          retention-days: ${{ inputs.retention-days }}
+
+      - name: Write build-label marker
+        # Companion to commit-keyed (promotable) artifacts: an artifact whose
+        # NAME records the label the bundle was stamped with
+        # (<artifact-name>.label.<label>), so a later promotion can check a
+        # requested label against the existing artifact without downloading
+        # it. The default throwaway artifact name doesn't need one.
+        if: inputs.artifact-name != 'webapp-dist'
+        env:
+          BUILD_LABEL: ${{ steps.set-label.outputs.value }}
+        run: printf '%s\n' "$BUILD_LABEL" > "$RUNNER_TEMP/build-label-marker"
+
+      - name: Upload build-label marker
+        if: inputs.artifact-name != 'webapp-dist'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ inputs.artifact-name }}.label.${{ steps.set-label.outputs.value }}
+          path: ${{ runner.temp }}/build-label-marker
+          retention-days: ${{ inputs.retention-days }}

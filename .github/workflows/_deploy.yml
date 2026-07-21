@@ -1,0 +1,439 @@
+name: Deploy
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: >
+          GitHub environment name (dev | stg | prod). The App Service name,
+          slot, resource group, OIDC client ID, and runtime configuration all
+          come from that environment's variables (APP_SERVICE_NAME,
+          SLOT_NAME, STAGING_SLOT, RESOURCE_GROUP, AZURE_CLIENT_ID,
+          RUNTIME_CONFIG_JSON) — the job's `environment:` declaration scopes
+          the vars context to it.
+        type: string
+        required: true
+      build-label:
+        description: >
+          Build label shown in the run summary, asserted by the smoke tests,
+          and used for the deployment tag when tag-deployment is set.
+        type: string
+        required: true
+      package-artifact:
+        description: Artifact name holding the sealed package (from _package.yml)
+        type: string
+        required: true
+      package-sha256:
+        description: >
+          Immutable sha256 (hex) of the package to deploy, from _package.yml
+          or a provenance-verified digest marker. Deploys always pin the
+          digest, so the bytes that ship are exactly the bytes the trusted
+          pipeline built.
+        type: string
+        required: true
+      package-run-id:
+        description: >
+          Run that produced the package. Set on every promotion path so the
+          artifact is fetched from the verified producing run rather than
+          from this run — the whole point of promotion is that nothing is
+          rebuilt here.
+        type: string
+        required: true
+      source-sha:
+        description: >
+          Commit the package was built from. Empty = this run's HEAD. Set on
+          the prod promotion/rollback path so the deployment tag points at
+          the milestone-branch commit that produced the package, not the
+          merge commit or current main HEAD.
+        type: string
+        required: false
+        default: ''
+      slot-swap:
+        description: >
+          Blue/green via App Service deployment slots (requires STAGING_SLOT
+          on the environment and OIDC auth, since the swap is an az call).
+          Deploys to the staging slot, smoke tests the slot's own hostname,
+          swaps it into the live slot, smoke tests the live hostname, and
+          swaps back if the post-swap smoke test fails. Environments without
+          a staging slot (dev/stg) leave this false.
+        type: boolean
+        required: false
+        default: false
+      tag-deployment:
+        description: >
+          Tag the deployed commit build/<environment>/<build-label> after a
+          successful deploy. stg/prod callers set this — stg tags are the
+          promotion gate's proof of a green staging deploy and the QA/UAT
+          audit trail; prod tags are the release audit trail. Dev deploys are
+          not tagged (the Deployments view and run history are the record).
+        type: boolean
+        required: false
+        default: false
+      milestone-only:
+        description: >
+          Assert the package's metadata says it was built on a milestone/*
+          branch. The prod path sets this: "the artifact originated from a
+          milestone branch" is one of its promotion preconditions, and this
+          proves it from the package itself rather than trusting the caller.
+        type: boolean
+        required: false
+        default: false
+      runner-labels:
+        description: >
+          JSON array of runner labels the deploy job requires. Deploys run on
+          self-hosted runners so they egress from an IP the App Service
+          access restrictions can allowlist. Once more than one runner
+          exists, give each environment's runner a distinct label and pin it
+          here (e.g. '["self-hosted", "prod-deploy"]') so prod deploys only
+          run on isolated prod runners — see getting-started's runner section.
+        type: string
+        required: false
+        default: '["self-hosted"]'
+    secrets:
+      publish-profile:
+        description: >
+          Compatibility fallback for environments whose federated credential
+          is not provisioned yet. When the environment defines
+          AZURE_CLIENT_ID this is ignored entirely and OIDC is used. See
+          docs/workload-identity-federation.md — a publish profile is a
+          long-lived credential with full site write and is not the intended
+          end state.
+        required: false
+
+jobs:
+  deploy:
+    name: Deploy to ${{ inputs.environment }}
+    # Self-hosted: deploys are control-plane (any runner could run them), but
+    # the smoke tests must reach the site, which is typically IP-restricted —
+    # so the job egresses from the allowlisted self-hosted runner. Needs az,
+    # gh, curl, jq, tar on PATH.
+    runs-on: ${{ fromJSON(inputs.runner-labels) }}
+    environment: ${{ inputs.environment }}
+    # A hung deploy or swap must not hold the environment's concurrency group
+    # (and the shared runner) for GitHub's 6-hour default.
+    timeout-minutes: 30
+    permissions:
+      id-token: write
+      contents: write
+      # Cross-run artifact download (the promotion path fetches the package
+      # from its producing run, not from this one).
+      actions: read
+
+    steps:
+      # For .github/scripts/verify-artifact.sh — the integrity checks below.
+      # No application source is used: the site content comes from the sealed
+      # package, never from a checkout.
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Download package
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ${{ inputs.package-artifact }}
+          path: ${{ runner.temp }}/pkg
+          run-id: ${{ inputs.package-run-id }}
+          github-token: ${{ github.token }}
+
+      - name: Verify package digest
+        # The first of four integrity gates. Pins the exact archive the
+        # promotion path resolved — the App Service equivalent of deploying
+        # an image by digest instead of by tag.
+        env:
+          EXPECTED: ${{ inputs.package-sha256 }}
+          ARTIFACT: ${{ inputs.package-artifact }}
+        run: |
+          source .github/scripts/verify-artifact.sh
+          # The uploaded artifact contains one file: <artifact-name>.tar.gz,
+          # where <artifact-name> is the .pkg name minus its suffix.
+          PKG="$RUNNER_TEMP/pkg/${ARTIFACT%.pkg}.tar.gz"
+          verify_package_digest "$PKG" "$EXPECTED"
+          echo "package=$PKG" >> "$GITHUB_ENV"
+
+      - name: Verify package attestation
+        # Cryptographic defense-in-depth behind the provenance-verified
+        # digest markers: the archive being deployed must carry a
+        # GitHub-signed build-provenance attestation from this repo's
+        # _package.yml. An archive that was never attested — or attested by
+        # anything else — fails before any deployment call runs.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh attestation verify "$package" \
+            --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/_package.yml"
+          echo "Attestation verified: this package was built by _package.yml in $GITHUB_REPOSITORY."
+
+      - name: Unseal and verify contents
+        # Gates three and four: every file matches the manifest _build.yml
+        # attested, and the package's own metadata agrees with what the
+        # promotion path resolved independently.
+        env:
+          EXPECTED_LABEL: ${{ inputs.build-label }}
+          EXPECTED_SHA: ${{ inputs.source-sha || github.sha }}
+          MILESTONE_ONLY: ${{ inputs.milestone-only }}
+        run: |
+          source .github/scripts/verify-artifact.sh
+          DEST="$RUNNER_TEMP/unsealed"
+          rm -rf "$DEST"
+          mkdir -p "$DEST"
+          tar -xzf "$package" -C "$DEST"
+          if [ ! -d "$DEST/site" ]; then
+            echo "::error::The package has no site/ directory — it was not produced by _package.yml."
+            exit 1
+          fi
+          verify_manifest "$DEST/site"
+          PREFIX=""
+          if [ "$MILESTONE_ONLY" = "true" ]; then
+            PREFIX="milestone/"
+          fi
+          validate_metadata "$DEST/metadata.json" "$EXPECTED_LABEL" "$EXPECTED_SHA" "$PREFIX"
+          echo "site=$DEST/site" >> "$GITHUB_ENV"
+
+      - name: Login to Azure
+        # OIDC is the model of record: a short-lived, job-scoped token bound
+        # to this repository AND this GitHub environment, with no stored
+        # cloud credential anywhere. The publish-profile fallback below
+        # exists only for environments whose federated credential is not
+        # provisioned yet.
+        if: ${{ vars.AZURE_CLIENT_ID != '' }}
+        uses: azure/login@532459ea530d8321f2fb9bb10d1e0bcf23869a43 # v3.0.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Resolve deployment target
+        id: target
+        env:
+          APP: ${{ vars.APP_SERVICE_NAME }}
+          RG: ${{ vars.RESOURCE_GROUP }}
+          SLOT: ${{ vars.SLOT_NAME }}
+          STAGING_SLOT: ${{ vars.STAGING_SLOT }}
+          SITE_URL: ${{ vars.SITE_URL }}
+          OIDC: ${{ vars.AZURE_CLIENT_ID }}
+          SWAP: ${{ inputs.slot-swap }}
+          PUBLISH_PROFILE: ${{ secrets.publish-profile }}
+        run: |
+          if [ -z "$APP" ]; then
+            echo "::error::APP_SERVICE_NAME is not set on the '${{ inputs.environment }}' environment."
+            exit 1
+          fi
+          if [ -z "$OIDC" ] && [ -z "$PUBLISH_PROFILE" ]; then
+            echo "::error::No deploy credential for '${{ inputs.environment }}': set AZURE_CLIENT_ID (federated credential — preferred) or supply the publish-profile secret. See docs/workload-identity-federation.md."
+            exit 1
+          fi
+          if [ "$SWAP" = "true" ]; then
+            if [ -z "$OIDC" ]; then
+              echo "::error::slot-swap needs the Azure CLI, which needs OIDC. Set AZURE_CLIENT_ID on this environment, or turn slot-swap off (deploys then go straight to the live slot with no blue/green)."
+              exit 1
+            fi
+            if [ -z "$STAGING_SLOT" ]; then
+              echo "::error::slot-swap is enabled but STAGING_SLOT is not set on the '${{ inputs.environment }}' environment. Create a staging slot on $APP and set the variable."
+              exit 1
+            fi
+            if [ -z "$RG" ]; then
+              echo "::error::slot-swap needs RESOURCE_GROUP on the '${{ inputs.environment }}' environment."
+              exit 1
+            fi
+          fi
+
+          # Live hostname: queried from Azure when OIDC is available (so a
+          # renamed site cannot silently smoke-test the wrong host), else the
+          # environment must state it.
+          LIVE_URL="$SITE_URL"
+          if [ -z "$LIVE_URL" ] && [ -n "$OIDC" ]; then
+            if [ -n "$SLOT" ]; then
+              HOST=$(az webapp show -n "$APP" -g "$RG" --slot "$SLOT" --query defaultHostName -o tsv)
+            else
+              HOST=$(az webapp show -n "$APP" -g "$RG" --query defaultHostName -o tsv)
+            fi
+            [ -n "$HOST" ] && LIVE_URL="https://$HOST"
+          fi
+          if [ -z "$LIVE_URL" ]; then
+            echo "::error::Could not determine the site URL to smoke test. Set SITE_URL on the '${{ inputs.environment }}' environment, or enable OIDC so it can be queried from Azure."
+            exit 1
+          fi
+
+          STAGING_URL=""
+          if [ "$SWAP" = "true" ]; then
+            HOST=$(az webapp show -n "$APP" -g "$RG" --slot "$STAGING_SLOT" --query defaultHostName -o tsv)
+            if [ -z "$HOST" ]; then
+              echo "::error::Could not resolve the hostname of slot '$STAGING_SLOT' on $APP — does the slot exist?"
+              exit 1
+            fi
+            STAGING_URL="https://$HOST"
+          fi
+
+          # Where webapps-deploy writes: the staging slot on the blue/green
+          # path, otherwise the environment's own slot (empty = production slot).
+          TARGET_SLOT="$SLOT"
+          [ "$SWAP" = "true" ] && TARGET_SLOT="$STAGING_SLOT"
+
+          echo "live-url=$LIVE_URL" >> "$GITHUB_OUTPUT"
+          echo "staging-url=$STAGING_URL" >> "$GITHUB_OUTPUT"
+          echo "target-slot=$TARGET_SLOT" >> "$GITHUB_OUTPUT"
+          echo "auth=$([ -n "$OIDC" ] && echo oidc || echo publish-profile)" >> "$GITHUB_OUTPUT"
+          echo "Deploying to $APP${TARGET_SLOT:+ (slot: $TARGET_SLOT)}; live URL $LIVE_URL"
+
+      - name: Apply runtime configuration
+        # The one file a deploy is allowed to change, and the reason the same
+        # artifact can serve every environment. The step asserts afterwards
+        # that nothing else moved — see .github/scripts/verify-artifact.sh.
+        env:
+          RUNTIME_CONFIG_JSON: ${{ vars.RUNTIME_CONFIG_JSON }}
+        run: |
+          source .github/scripts/verify-artifact.sh
+          apply_runtime_config "$site" "$RUNTIME_CONFIG_JSON"
+          echo "runtime_config_sha=$RUNTIME_CONFIG_SHA" >> "$GITHUB_ENV"
+
+      - name: Deploy to App Service
+        uses: azure/webapps-deploy@02a81bead70021f5284939794bcec79c271ab383 # v3.0.8
+        with:
+          app-name: ${{ vars.APP_SERVICE_NAME }}
+          slot-name: ${{ steps.target.outputs.target-slot }}
+          # Empty on the OIDC path: the action then uses the azure/login
+          # session above. Supplying both would be ambiguous.
+          publish-profile: ${{ steps.target.outputs.auth == 'publish-profile' && secrets.publish-profile || '' }}
+          package: ${{ env.site }}
+
+      - name: Smoke test the staged slot
+        # Blue/green: prove the new bytes are healthy on the staging slot's
+        # own hostname BEFORE any user traffic can reach them. A failure here
+        # aborts the deploy with production untouched.
+        if: ${{ inputs.slot-swap }}
+        env:
+          URL: ${{ steps.target.outputs.staging-url }}
+          EXPECTED: ${{ inputs.build-label }}
+        run: |
+          .github/scripts/smoke-test.sh "$URL" "$EXPECTED" "staged slot"
+
+      - name: Swap the staged slot into production
+        id: swap
+        if: ${{ inputs.slot-swap }}
+        env:
+          APP: ${{ vars.APP_SERVICE_NAME }}
+          RG: ${{ vars.RESOURCE_GROUP }}
+          STAGING_SLOT: ${{ vars.STAGING_SLOT }}
+          SLOT: ${{ vars.SLOT_NAME }}
+        run: |
+          if [ -n "$SLOT" ]; then
+            az webapp deployment slot swap -n "$APP" -g "$RG" --slot "$STAGING_SLOT" --target-slot "$SLOT" --output none
+          else
+            az webapp deployment slot swap -n "$APP" -g "$RG" --slot "$STAGING_SLOT" --output none
+          fi
+          echo "Swapped $STAGING_SLOT into ${SLOT:-production}."
+
+      - name: Smoke test deployment
+        # Same contract as the staged-slot test, through the surface users
+        # actually hit. Catches a swap that silently didn't take effect as
+        # well as a deploy that shipped the wrong bytes.
+        env:
+          URL: ${{ steps.target.outputs.live-url }}
+          EXPECTED: ${{ inputs.build-label }}
+        run: |
+          .github/scripts/smoke-test.sh "$URL" "$EXPECTED" "deployment"
+
+      - name: Swap back after a failed post-swap smoke test
+        # steps.swap.outcome == 'success' means the swap actually happened — a
+        # pre-swap failure (bad bytes caught on the staging slot) must NOT
+        # touch production, and a non-swap deploy has nothing to swap back.
+        # The job still fails; this only restores the previous release.
+        if: ${{ failure() && steps.swap.outcome == 'success' }}
+        env:
+          APP: ${{ vars.APP_SERVICE_NAME }}
+          RG: ${{ vars.RESOURCE_GROUP }}
+          STAGING_SLOT: ${{ vars.STAGING_SLOT }}
+          SLOT: ${{ vars.SLOT_NAME }}
+        run: |
+          echo "::error::Post-swap smoke test failed — swapping back to the previous release."
+          # After a swap the previous release sits in the staging slot, so
+          # swapping again restores it.
+          if [ -n "$SLOT" ]; then
+            az webapp deployment slot swap -n "$APP" -g "$RG" --slot "$STAGING_SLOT" --target-slot "$SLOT" --output none
+          else
+            az webapp deployment slot swap -n "$APP" -g "$RG" --slot "$STAGING_SLOT" --output none
+          fi
+          echo "Swapped back. Production is serving the previous release."
+
+      - name: Output deployment summary
+        env:
+          URL: ${{ steps.target.outputs.live-url }}
+          DIGEST: ${{ inputs.package-sha256 }}
+          LABEL: ${{ inputs.build-label }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          AUTH: ${{ steps.target.outputs.auth }}
+          SWAPPED: ${{ inputs.slot-swap }}
+        run: |
+          echo "Deployed $LABEL to $ENVIRONMENT: $URL"
+          {
+            echo "### 🚀 Deployed \`$LABEL\` to **$ENVIRONMENT**$([ "$SWAPPED" = "true" ] && echo ' (blue/green slot swap)')"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Site | $URL |"
+            echo "| Build info | $URL/build-info.js |"
+            echo "| Package sha256 | \`$DIGEST\` |"
+            echo "| Runtime config sha256 | \`$runtime_config_sha\` |"
+            echo "| Auth | $AUTH |"
+            echo ""
+            echo "The package digest above is the same archive built once on the milestone branch. Only \`runtime-config.js\` differs between environments."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Tag deployment
+        if: ${{ inputs.tag-deployment }}
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          SOURCE_SHA: ${{ inputs.source-sha }}
+          # Via env, not interpolated into the script source — a label can't
+          # inject JS even if upstream validation is ever loosened.
+          TAG_REF: refs/tags/build/${{ inputs.environment }}/${{ inputs.build-label }}
+        with:
+          script: |
+            // Tag the commit the package was built from — on the prod
+            // promotion/rollback path that is the milestone branch head, not
+            // this run's HEAD.
+            const sha = process.env.SOURCE_SHA || context.sha;
+            const tagRef = process.env.TAG_REF;
+            try {
+              await github.rest.git.createRef({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                ref: tagRef,
+                sha
+              });
+            } catch (err) {
+              if (err.status !== 422) throw err;
+              const existing = await github.rest.git.getRef({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                ref: tagRef.replace('refs/', '')
+              });
+              if (existing.data.object.sha === sha) {
+                core.info(`Tag already points at ${sha} — nothing to do.`);
+              } else {
+                core.setFailed(`${tagRef} already points at ${existing.data.object.sha} but this deploy is ${sha}. Deployment tags are immutable — use a new label.`);
+              }
+            }
+
+      - name: Notify deploy failure
+        # Opt-in push notification: set DEPLOY_ALERT_WEBHOOK (environment or
+        # repo variable) to a chat webhook accepting a {"text": ...} payload
+        # (Slack/Teams-style). Without it a failed deploy — including an
+        # executed swap-back, which is a prod incident — is visible only to
+        # whoever watches the Actions tab.
+        # cancelled() is load-bearing: a job killed by timeout-minutes (the
+        # hung-deploy case) reports *cancelled*, not failed — failure() alone
+        # would skip the alert in exactly the scenario the timeout exists for.
+        # GitHub still runs condition-matching steps during cancellation
+        # teardown. Manual cancellations alert too, which is correct for a
+        # deploy job (concurrency never auto-cancels these).
+        if: ${{ (failure() || cancelled()) && vars.DEPLOY_ALERT_WEBHOOK != '' }}
+        env:
+          WEBHOOK: ${{ vars.DEPLOY_ALERT_WEBHOOK }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          BUILD_LABEL: ${{ inputs.build-label }}
+          STATUS: ${{ job.status }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          jq -n --arg text "🚨 Deploy of $BUILD_LABEL to $ENVIRONMENT did not succeed (status: $STATUS): $RUN_URL" '{text: $text}' \
+            | curl -fsS --max-time 10 -H 'Content-Type: application/json' -d @- "$WEBHOOK" \
+            || echo "::warning::Could not deliver the failure notification to DEPLOY_ALERT_WEBHOOK."

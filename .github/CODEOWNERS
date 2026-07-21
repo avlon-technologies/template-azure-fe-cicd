@@ -1,0 +1,12 @@
+# The workflows are this template's product — changes to anything under
+# .github/ (workflows, scripts, Dependabot config, this file) require review
+# by the pipeline owners. Pair with a ruleset that enforces code-owner review
+# for the control to have teeth.
+#
+# The scripts directory deserves particular attention: find-verified-artifact.sh
+# is the promotion path's trust anchor, and verify-artifact.sh is what stands
+# between a tampered artifact and production.
+#
+# When adopting the template, replace the owner below with your team,
+# e.g. @your-org/platform-team.
+/.github/ @mikekangdev

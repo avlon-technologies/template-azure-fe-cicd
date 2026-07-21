@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Azure FE CI/CD Template</title>
+    <!--
+      Load order matters, and it is guaranteed: classic scripts run before
+      module scripts (modules are implicitly deferred), so both globals below
+      are set before any application code evaluates.
+
+      runtime-config.js  — environment-specific configuration. The artifact
+                           ships safe defaults; the deploy step overwrites
+                           this ONE file per environment. It is the reason
+                           the same bytes can serve dev, stg, and prod.
+      build-info.js      — what the pipeline stamped into this artifact. The
+                           post-deploy smoke test reads it to prove the
+                           *intended* build is the one actually serving.
+
+      Both are `.js` on purpose: the IIS SPA rewrite in public/web.config
+      rewrites anything that is not a known static extension to index.html,
+      and `.json` is not in that list — a config.json would silently return
+      the HTML shell. See docs/runtime-configuration.md.
+    -->
+    <script src="/runtime-config.js"></script>
+    <script src="/build-info.js"></script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

@@ -1,0 +1,246 @@
+name: CI/CD — Main → PROD
+
+# Merging a milestone into main ships it. This workflow never builds: it
+# locates the exact package that DEV ran and STG validated, proves four
+# things about it, and deploys those bytes.
+#
+#   1. It originated from a milestone branch  (provenance check, branch prefix)
+#   2. Its commit exists in main              (ancestry check)
+#   3. It was already validated in STG        (build/stg/<label> tag)
+#   4. Its bytes are the built bytes          (digest + attestation + manifest,
+#                                              enforced inside _deploy.yml)
+#
+# There is no build or package job. A failure at any gate is a hard stop with
+# recovery instructions — prod never falls back to a rebuild of untested
+# source.
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      label:
+        description: 'Build label to roll back to (e.g. ms-2026.07.42). See the Releases page or the build/prod/* tags.'
+        required: true
+        type: string
+
+# Serialize prod deploys — overlapping runs would race the slot swap. Queued
+# runs wait; only the newest queued run is kept (superseded ones are dropped,
+# which reconcile-releases.yml audits for).
+concurrency:
+  group: deploy-prod
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Verify promotion candidate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      label: ${{ steps.locate.outputs.label }}
+      sha: ${{ steps.locate.outputs.sha }}
+      milestone: ${{ steps.candidate.outputs.milestone }}
+      package-artifact: ${{ steps.locate.outputs.package-artifact }}
+      package-sha256: ${{ steps.locate.outputs.package-sha256 }}
+      run-id: ${{ steps.locate.outputs.run-id }}
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: main
+          # Full history + tags: the ancestry gate below asks git whether the
+          # candidate commit is contained in main, and the STG gate reads
+          # deployment tags. Treeless keeps it cheap (commit objects only).
+          fetch-depth: 0
+          filter: tree:0
+          fetch-tags: true
+
+      - name: Validate dispatch
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        # The dispatch branch dropdown cannot be restricted in the GitHub UI,
+        # and this guard only exists on refs that contain it — the prod
+        # environment's deployment branch policy (main only) is the
+        # enforcement of record. This fails faster, with a better message.
+        env:
+          REF: ${{ github.ref }}
+          LABEL: ${{ inputs.label }}
+        run: |
+          if [ "$REF" != "refs/heads/main" ]; then
+            echo "::error::Main → PROD dispatches must run from main (got '${REF#refs/heads/}'). To ship a milestone, merge its PR into main — the push run promotes the STG-tested package. To roll back, dispatch from main with a previously deployed label."
+            exit 1
+          fi
+          if [[ ! "$LABEL" =~ ^[0-9A-Za-z.-]+$ ]]; then
+            echo "::error::Label '$LABEL' contains characters no build label can contain (allowed: letters, digits, '.', '-')."
+            exit 1
+          fi
+
+      - name: Identify the candidate commit
+        id: candidate
+        # Push: the milestone branch head is the merge commit's second parent.
+        #   A push with no second parent means the PR was squashed or rebased,
+        #   which destroys the link to the package that DEV and STG ran — a
+        #   hard error, not a rebuild.
+        # Dispatch: resolve the commit from the label's deployment tag
+        #   (rollback path).
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          LABEL: ${{ inputs.label }}
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            # Any environment's tag for this label identifies the commit; prod
+            # is preferred (it was demonstrably shipped), stg is accepted
+            # (a candidate that was validated but whose prod run never
+            # completed — exactly what reconcile-releases.yml reports).
+            SHA=$(git rev-list -n 1 "build/prod/$LABEL" 2>/dev/null || true)
+            SOURCE="build/prod/$LABEL"
+            if [ -z "$SHA" ]; then
+              SHA=$(git rev-list -n 1 "build/stg/$LABEL" 2>/dev/null || true)
+              SOURCE="build/stg/$LABEL"
+            fi
+            if [ -z "$SHA" ]; then
+              echo "::error::No build/prod/$LABEL or build/stg/$LABEL tag exists, so the package for '$LABEL' cannot be located. Check the label against the Releases page or the repository's tags."
+              exit 1
+            fi
+            echo "Rollback: '$LABEL' resolves to $SHA via $SOURCE"
+            echo "milestone=" >> "$GITHUB_OUTPUT"
+          else
+            SHA=$(git rev-parse -q --verify "$GITHUB_SHA^2" 2>/dev/null || true)
+            if [ -z "$SHA" ]; then
+              echo "::error::The push to main ($GITHUB_SHA) is not a merge commit, so the milestone package it should promote cannot be located (was the PR squash- or rebase-merged?). main must be configured to allow merge commits only. Refusing to rebuild for prod."
+              exit 1
+            fi
+            MILESTONE=$(printf '%s' "$COMMIT_MESSAGE" | head -1 | grep -oE 'milestone/[0-9A-Za-z.-]+' | head -1 || true)
+            echo "Milestone head to promote: $SHA${MILESTONE:+ (from $MILESTONE)}"
+            echo "milestone=${MILESTONE#milestone/}" >> "$GITHUB_OUTPUT"
+          fi
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Gate 2 — the commit exists in main
+        # A package can only ship to prod if the code it was built from is
+        # actually on the release branch. On the push path this is true by
+        # construction; on the rollback path it is a real check — a tag can
+        # point at a commit that was never merged, or that a force-push
+        # removed from main's history.
+        env:
+          SHA: ${{ steps.candidate.outputs.sha }}
+        run: |
+          if ! git merge-base --is-ancestor "$SHA" origin/main; then
+            echo "::error::Commit $SHA is not contained in main. Only code that has been merged to main may run in production. If this is a rollback, the target version's history is no longer on main."
+            exit 1
+          fi
+          echo "Ancestry verified: $SHA is contained in main."
+
+      - name: Gate 1 & 3 — provenance and staging validation
+        id: locate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.candidate.outputs.sha }}
+        run: |
+          # Gate 1 — provenance: artifact *names* are forgeable (any workflow
+          # in the repo can upload one called webapp-<sha>). Promote only an
+          # artifact whose producing run was the milestone pipeline building
+          # this exact commit ON A MILESTONE BRANCH — that last clause is how
+          # "the artifact originated from a milestone branch" is proven rather
+          # than assumed. Shared, tested logic:
+          # .github/scripts/find-verified-artifact.sh (keep the trusted list
+          # in sync with entry-workflow renames — customization.md §2).
+          NAME="webapp-$SHA"
+          source .github/scripts/find-verified-artifact.sh
+          find_verified_artifact "$NAME" "$SHA" ".github/workflows/on-milestone.yml" "milestone/"
+          if [ -z "$FVA_RUN_ID" ]; then
+            if [ "$FVA_ARTIFACTS_FOUND" = "true" ]; then
+              echo "::error::Artifact(s) named $NAME exist, but none was produced by the milestone pipeline building $SHA on a milestone branch. Refusing to promote unverifiable bytes to prod. Review the warnings above for which runs uploaded them (possible tampering), then push to the milestone branch to produce a fresh package and re-validate it in STG."
+            else
+              echo "::error::No unexpired package for $SHA — its milestone build never ran, or it passed the 90-day retention window. Push to the milestone branch, promote to STG, verify, then re-run this workflow."
+            fi
+            exit 1
+          fi
+          echo "Provenance verified: package built by run $FVA_RUN_ID on branch '$FVA_HEAD_BRANCH'."
+
+          source .github/scripts/run-markers.sh
+          MARKER_NAMES=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$FVA_RUN_ID/artifacts?per_page=100" \
+            --jq '.artifacts[].name')
+          LABEL=$(marker_value "$MARKER_NAMES" "$NAME.label.") || LABEL=""
+          DIGEST=$(marker_value "$MARKER_NAMES" "$NAME.sha256.") || DIGEST=""
+          if [ -z "$LABEL" ] || [ -z "$DIGEST" ]; then
+            echo "::error::The package for $SHA is missing its label or digest marker, so it cannot be pinned. Push to the milestone branch to produce a fresh package, validate it in STG, then re-run."
+            exit 1
+          fi
+
+          # Gate 3 — staging validation. "A package exists" is not "staging
+          # tested it": the artifact is uploaded at build time, long before
+          # any stg deploy. A build/stg/* tag is created only after an stg
+          # deploy passes its smoke test, so require one on this commit.
+          STG_TAG=$(git tag --points-at "$SHA" 'build/stg/*' | head -1)
+          if [ -z "$STG_TAG" ]; then
+            echo "::error::No build/stg/* tag points at $SHA — this package was never successfully deployed to staging. Run 'Promote → STG' for this milestone, verify staging, then re-run this workflow."
+            exit 1
+          fi
+          if [ "$STG_TAG" != "build/stg/$LABEL" ]; then
+            echo "::error::The staging tag on $SHA is '$STG_TAG' but this package is labelled '$LABEL'. Refusing to promote a build staging did not validate."
+            exit 1
+          fi
+          echo "Staging validation verified: $STG_TAG points at $SHA."
+
+          echo "Promoting $NAME.pkg — label '$LABEL', sha256 $DIGEST."
+          echo "label=$LABEL" >> "$GITHUB_OUTPUT"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "run-id=$FVA_RUN_ID" >> "$GITHUB_OUTPUT"
+          echo "package-artifact=$NAME.pkg" >> "$GITHUB_OUTPUT"
+          echo "package-sha256=$DIGEST" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    needs: prepare
+    permissions:
+      id-token: write
+      contents: write
+      actions: read
+    uses: ./.github/workflows/_deploy.yml
+    with:
+      environment: prod
+      build-label: ${{ needs.prepare.outputs.label }}
+      package-artifact: ${{ needs.prepare.outputs.package-artifact }}
+      package-sha256: ${{ needs.prepare.outputs.package-sha256 }}
+      package-run-id: ${{ needs.prepare.outputs.run-id }}
+      # Tag the milestone-branch commit the package was built from, not this
+      # run's HEAD (the merge commit).
+      source-sha: ${{ needs.prepare.outputs.sha }}
+      # Blue/green: deploy to the staging slot, smoke test it, swap it in,
+      # smoke test production, swap back on failure.
+      slot-swap: true
+      tag-deployment: true
+      # Gate 1, re-asserted from inside the package's own metadata rather
+      # than trusting this caller.
+      milestone-only: true
+    secrets:
+      publish-profile: ${{ secrets.AZURE_PUBLISH_PROFILE_PROD }}
+
+  release:
+    name: Create GitHub Release
+    # Only when the deploy succeeded and this was a milestone merge push —
+    # not a rollback dispatch (the release already exists for that label).
+    if: ${{ !failure() && !cancelled() && github.event_name == 'push' }}
+    needs: [prepare, deploy]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Create release for ${{ needs.prepare.outputs.label }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LABEL: ${{ needs.prepare.outputs.label }}
+          MILESTONE: ${{ needs.prepare.outputs.milestone }}
+        run: |
+          TAG="release/$LABEL"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "Release $TAG already exists — skipping."
+            exit 0
+          fi
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "${MILESTONE:+Milestone $MILESTONE — }$LABEL" \
+            --generate-notes

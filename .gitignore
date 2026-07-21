@@ -1,0 +1,31 @@
+# Build outputs
+dist/
+artifacts/
+package/
+
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Test results
+coverage/
+test-results/
+*.trx
+
+# Editors
+.vs/
+.idea/
+.vscode/
+*.user
+*.suo
+
+# Local settings and secrets — runtime config is supplied per environment at
+# deploy time; a local override must never be committed.
+.env
+.env.local
+.env.*.local
+public/runtime-config.local.js
+
+# OS files
+.DS_Store
+Thumbs.db

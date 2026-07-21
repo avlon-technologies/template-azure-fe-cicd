@@ -1,0 +1,18 @@
+version: 2
+updates:
+  # The app's npm dependencies. pnpm lockfiles are supported natively;
+  # Dependabot updates pnpm-lock.yaml alongside package.json, which keeps
+  # `pnpm install --frozen-lockfile` green in CI.
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+
+  # Action SHA pins. Every `uses:` in this repo is pinned to a full commit
+  # SHA with a `# vX.Y.Z` comment; Dependabot bumps both together.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5

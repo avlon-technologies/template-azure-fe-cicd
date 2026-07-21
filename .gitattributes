@@ -1,0 +1,9 @@
+# Shell scripts are sourced/executed on Linux runners — they must never
+# be checked out with CRLF line endings (Windows autocrlf would otherwise
+# rewrite them).
+*.sh text eol=lf
+
+# The lockfile is the supply-chain source of truth (`pnpm install
+# --frozen-lockfile`). A CRLF rewrite changes its bytes without changing its
+# meaning, which is confusing in diffs and in checksum comparisons.
+pnpm-lock.yaml text eol=lf

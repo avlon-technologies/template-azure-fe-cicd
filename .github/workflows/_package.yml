@@ -1,0 +1,191 @@
+name: Package
+
+# Packages the tested build output as a single immutable archive — this
+# template's stand-in for a container image digest.
+#
+# The source template (Azure Container Apps) could hand Azure an immutable
+# `sha256:` image digest and let the platform guarantee the bytes. App Service
+# has no equivalent primitive for a static bundle, so the same property is
+# reconstructed here: the tested dist/ is sealed into one .tar.gz, its sha256
+# becomes the thing every downstream deploy pins, and a build-provenance
+# attestation is signed over that archive. A commit-keyed digest marker
+# artifact (<artifact-name>.sha256.<hex>) lets the stg promotion and the prod
+# path resolve the digest from the producing run without downloading it.
+#
+# There is deliberately NO build step here: the app content comes from the
+# tested artifact produced by _build.yml in the same run, never from a source
+# rebuild.
+
+on:
+  workflow_call:
+    inputs:
+      build-label:
+        description: Build label the package records in its metadata
+        type: string
+        required: true
+      artifact-name:
+        description: >
+          Build artifact (from _build.yml, same run) to seal. Also prefixes
+          the package and its digest marker.
+        type: string
+        required: true
+      retention-days:
+        description: Package and marker retention (promotable builds keep 90 days)
+        type: number
+        required: false
+        default: 90
+    outputs:
+      package-sha256:
+        description: Immutable sha256 (hex) of the package archive that deploys must pin
+        value: ${{ jobs.package.outputs.package-sha256 }}
+      package-artifact:
+        description: Artifact name holding the sealed package
+        value: ${{ jobs.package.outputs.package-artifact }}
+
+jobs:
+  package:
+    name: Package artifact
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    outputs:
+      package-sha256: ${{ steps.seal.outputs.sha256 }}
+      package-artifact: ${{ steps.seal.outputs.artifact }}
+
+    steps:
+      - name: Download build artifact
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ${{ inputs.artifact-name }}
+          path: ./site
+
+      - name: Verify the downloaded build before sealing it
+        # Cheap, and it localises corruption: a manifest failure here means
+        # the build artifact was damaged in transit or tampered with between
+        # jobs, and it is far easier to diagnose now than at deploy time.
+        run: |
+          if [ ! -f site/SHA256SUMS ]; then
+            echo "::error::The build artifact contains no SHA256SUMS — _build.yml did not produce a manifest. Refusing to package unverifiable bytes."
+            exit 1
+          fi
+          (cd site && sha256sum -c --quiet SHA256SUMS)
+          echo "Build artifact verified: $(wc -l < site/SHA256SUMS) files match the manifest."
+
+      - name: Write package metadata
+        # The package's own claim about what it is. The promotion paths
+        # resolve the same facts independently (from markers, git, and
+        # deployment tags) and .github/scripts/verify-artifact.sh asserts the
+        # two agree before any deploy — a right-named artifact carrying a
+        # different build is rejected.
+        env:
+          LABEL: ${{ inputs.build-label }}
+          COMMIT: ${{ github.sha }}
+          BRANCH: ${{ github.ref_name }}
+          REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+        run: |
+          # Values reach jq as arguments, never interpolated into the JSON
+          # source — a branch name cannot inject structure.
+          MANIFEST_SHA=$(sha256sum site/SHA256SUMS | cut -d' ' -f1)
+          FILE_COUNT=$(wc -l < site/SHA256SUMS | tr -d ' ')
+          jq -n \
+            --arg label "$LABEL" \
+            --arg commit "$COMMIT" \
+            --arg branch "$BRANCH" \
+            --arg repository "$REPOSITORY" \
+            --arg runId "$RUN_ID" \
+            --arg runAttempt "$RUN_ATTEMPT" \
+            --arg workflowRef "$WORKFLOW_REF" \
+            --arg manifestSha256 "$MANIFEST_SHA" \
+            --arg fileCount "$FILE_COUNT" \
+            --arg builtAt "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            '{
+              schemaVersion: 1,
+              label: $label,
+              commit: $commit,
+              branch: $branch,
+              repository: $repository,
+              runId: $runId,
+              runAttempt: $runAttempt,
+              workflowRef: $workflowRef,
+              builtAt: $builtAt,
+              manifestSha256: $manifestSha256,
+              fileCount: ($fileCount | tonumber)
+            }' > metadata.json
+          cat metadata.json
+
+      - name: Seal the package
+        id: seal
+        env:
+          ARTIFACT: ${{ inputs.artifact-name }}
+        run: |
+          # Reproducible tar flags: fixed ordering, epoch timestamps, and no
+          # owner/group metadata, so the same inputs produce the same archive
+          # bytes. Without them the digest would change run to run for reasons
+          # that have nothing to do with the app.
+          PKG="$ARTIFACT.tar.gz"
+          tar --sort=name \
+              --mtime='UTC 1970-01-01' \
+              --owner=0 --group=0 --numeric-owner \
+              --format=gnu \
+              -czf "$PKG" metadata.json site
+          DIGEST=$(sha256sum "$PKG" | cut -d' ' -f1)
+          echo "Package $PKG sealed: sha256 $DIGEST ($(stat -c%s "$PKG") bytes)"
+          echo "sha256=$DIGEST" >> "$GITHUB_OUTPUT"
+          echo "file=$PKG" >> "$GITHUB_OUTPUT"
+          echo "artifact=$ARTIFACT.pkg" >> "$GITHUB_OUTPUT"
+
+      - name: Attest package provenance
+        # Signs the sealed archive itself. Together with _build.yml's
+        # attestation over SHA256SUMS this gives two independent proofs on
+        # the deploy path: "this archive came from this repo's _package.yml"
+        # and "these files are the files the build produced".
+        uses: actions/attest-build-provenance@0f67c3f4856b2e3261c31976d6725780e5e4c373 # v4.1.1
+        with:
+          subject-path: ${{ steps.seal.outputs.file }}
+
+      - name: Upload package
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ steps.seal.outputs.artifact }}
+          path: ${{ steps.seal.outputs.file }}
+          retention-days: ${{ inputs.retention-days }}
+
+      - name: Write digest marker
+        # Mirrors the label marker from _build.yml: an artifact whose NAME
+        # records the package digest (<artifact-name>.sha256.<hex>), so the
+        # stg promotion and the prod path resolve what to pin via the
+        # (provenance-verified) producing run, without downloading anything.
+        env:
+          DIGEST: ${{ steps.seal.outputs.sha256 }}
+        run: printf '%s\n' "$DIGEST" > "$RUNNER_TEMP/package-digest-marker"
+
+      - name: Upload digest marker
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ inputs.artifact-name }}.sha256.${{ steps.seal.outputs.sha256 }}
+          path: ${{ runner.temp }}/package-digest-marker
+          retention-days: ${{ inputs.retention-days }}
+
+      - name: Summarise the package
+        env:
+          LABEL: ${{ inputs.build-label }}
+          DIGEST: ${{ steps.seal.outputs.sha256 }}
+          ARTIFACT: ${{ steps.seal.outputs.artifact }}
+        run: |
+          {
+            echo "### 📦 Packaged \`$LABEL\`"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Artifact | \`$ARTIFACT\` |"
+            echo "| sha256 | \`$DIGEST\` |"
+            echo "| Commit | \`$GITHUB_SHA\` |"
+            echo ""
+            echo "This exact archive is what dev, stg, and prod deploy. Nothing downstream rebuilds it."
+          } >> "$GITHUB_STEP_SUMMARY"

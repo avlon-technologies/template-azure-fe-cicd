@@ -1,0 +1,120 @@
+name: CI/CD — Milestone → DEV
+
+# Every successful push to a milestone branch builds once, seals the result
+# into an immutable package, and deploys that package to DEV automatically.
+# The same package is later promoted — never rebuilt — to STG
+# (promote-staging.yml) and to PROD (on-main.yml).
+
+on:
+  push:
+    branches:
+      - milestone/**
+  # No inputs: the build label is a pure function of the commit (branch name
+  # + commit height), so there is nothing for the operator to choose — a
+  # dispatch means "build and deploy this branch's HEAD to dev".
+  workflow_dispatch:
+
+# Serialize dev deploys — rapid pushes to a milestone branch must not overlap
+# on the App Service. Queued runs wait; only the newest queued run is kept.
+concurrency:
+  group: deploy-dev
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Resolve build label
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      label: ${{ steps.version.outputs.value }}
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          # Full history: the label embeds the commit height
+          # (git rev-list --count), which a shallow clone would report as 1.
+          # Treeless partial clone keeps this cheap as history grows — the
+          # count needs commit objects only, no trees or blobs.
+          fetch-depth: 0
+          filter: tree:0
+
+      - name: Derive label from the commit
+        id: version
+        # The label is deterministic — milestone name + commit height — so
+        # every build of the same commit produces the same label, and the
+        # push build's package is what every later promotion resolves.
+        env:
+          REF: ${{ github.ref_name }}
+        run: |
+          # The dispatch form's branch selector defaults to the repo's
+          # default branch (main) — reject anything that isn't actually a
+          # milestone branch before touching label logic, so a mis-set
+          # selector fails fast instead of building the wrong ref.
+          if [[ "$REF" != milestone/* ]]; then
+            echo "::error::This workflow must be run from a milestone/* branch, not '$REF'. Check the 'Use workflow from' branch selector on the dispatch form — it defaults to the repository's default branch."
+            exit 1
+          fi
+          NAME="${REF#milestone/}"
+          if [ -z "$NAME" ]; then
+            echo "::error::Branch '$REF' has no milestone name after the prefix."
+            exit 1
+          fi
+          HEIGHT=$(git rev-list --count HEAD)
+          VALUE="ms-$NAME.$HEIGHT"
+          # Labels become artifact names, marker names, and git tags — restrict
+          # to a safe charset. The label inherits the branch name, which can
+          # carry characters artifact names reject.
+          if [[ ! "$VALUE" =~ ^[0-9A-Za-z.-]+$ ]]; then
+            echo "::error::Label '$VALUE' contains unsupported characters (allowed: letters, digits, '.', '-'). Rename the branch, e.g. milestone/2026.07."
+            exit 1
+          fi
+          echo "Milestone '$NAME' at height $HEIGHT → label $VALUE"
+          echo "value=$VALUE" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: prepare
+    permissions:
+      contents: read
+      # attest: true needs these — provenance attestation on the manifest.
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/_build.yml
+    with:
+      version: ${{ needs.prepare.outputs.label }}
+      # Every build on a milestone branch is promotable: labels are
+      # commit-derived, so this build already carries the label every later
+      # promotion will resolve. Commit-keyed name, 90-day retention.
+      artifact-name: webapp-${{ github.sha }}
+      retention-days: 90
+      attest: true
+    secrets:
+      npm-token: ${{ secrets.NPM_PACKAGES_TOKEN }}
+
+  package:
+    needs: [prepare, build]
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/_package.yml
+    with:
+      build-label: ${{ needs.build.outputs.build-label }}
+      artifact-name: webapp-${{ github.sha }}
+      retention-days: 90
+
+  deploy:
+    needs: [prepare, build, package]
+    permissions:
+      id-token: write
+      contents: write
+      actions: read
+    uses: ./.github/workflows/_deploy.yml
+    with:
+      environment: dev
+      build-label: ${{ needs.build.outputs.build-label }}
+      package-artifact: ${{ needs.package.outputs.package-artifact }}
+      package-sha256: ${{ needs.package.outputs.package-sha256 }}
+      package-run-id: ${{ github.run_id }}
+      # No tag-deployment: dev deploys are disposable; the Deployments view
+      # and run history are the record. STG is where the audit trail starts.
+    secrets:
+      publish-profile: ${{ secrets.AZURE_PUBLISH_PROFILE_DEV }}

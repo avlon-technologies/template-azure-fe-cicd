@@ -1,0 +1,11 @@
+# pnpm >= 10 blocks dependency post-install scripts by default — they are
+# arbitrary code execution during `pnpm install`, on every developer machine
+# and every CI runner. Only packages that genuinely need one are allow-listed
+# here, and adding an entry is a supply-chain decision that belongs in review
+# (this file sits at the repo root and is reviewed like any other config).
+#
+# @swc/core and esbuild link platform-native binaries; without their scripts
+# Vite cannot transform or bundle.
+allowBuilds:
+  '@swc/core': true
+  esbuild: true

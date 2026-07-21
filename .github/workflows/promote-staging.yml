@@ -1,0 +1,169 @@
+name: Promote → STG
+
+# Manual promotion of an existing, DEV-tested package to STG.
+#
+# There is deliberately NO build or package job in this file. Promotion means
+# "deploy the exact artifact that already exists", and the strongest way to
+# guarantee that is to make rebuilding structurally impossible rather than
+# conditionally skipped. If no verified artifact can be found, this workflow
+# fails and tells the operator to push to the milestone branch — it never
+# quietly produces new bytes.
+
+on:
+  workflow_dispatch:
+    inputs:
+      milestone-branch:
+        description: 'Milestone branch to promote from (e.g. milestone/2026.07). Its HEAD is promoted unless a commit is given.'
+        required: true
+        type: string
+      commit:
+        description: 'Optional: a specific commit on that branch to promote. Leave empty to promote the branch HEAD.'
+        required: false
+        type: string
+
+# Dispatches deploy to stg — serialize them so two promotions cannot race the
+# same site.
+concurrency:
+  group: deploy-stg
+  cancel-in-progress: false
+
+jobs:
+  locate:
+    name: Locate verified package
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      label: ${{ steps.locate.outputs.label }}
+      sha: ${{ steps.locate.outputs.sha }}
+      package-artifact: ${{ steps.locate.outputs.package-artifact }}
+      package-sha256: ${{ steps.locate.outputs.package-sha256 }}
+      run-id: ${{ steps.locate.outputs.run-id }}
+    steps:
+      # Needed for .github/scripts/find-verified-artifact.sh and
+      # run-markers.sh (the shared provenance/marker logic sourced below).
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Resolve the commit to promote
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ inputs.milestone-branch }}
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          if [[ "$BRANCH" != milestone/* ]]; then
+            echo "::error::'$BRANCH' is not a milestone branch. Only milestone/* branches produce promotable packages."
+            exit 1
+          fi
+          if [[ ! "$BRANCH" =~ ^milestone/[0-9A-Za-z.-]+$ ]]; then
+            echo "::error::Milestone branch '$BRANCH' contains characters that cannot appear in a build label (allowed: letters, digits, '.', '-')."
+            exit 1
+          fi
+          if ! HEAD_SHA=$(gh api "repos/$GITHUB_REPOSITORY/branches/$BRANCH" --jq '.commit.sha' 2>/dev/null); then
+            echo "::error::Branch '$BRANCH' does not exist in $GITHUB_REPOSITORY."
+            exit 1
+          fi
+          if [ -z "$COMMIT" ]; then
+            SHA="$HEAD_SHA"
+            echo "Promoting the HEAD of $BRANCH: $SHA"
+          else
+            if [[ ! "$COMMIT" =~ ^[0-9a-f]{7,40}$ ]]; then
+              echo "::error::'$COMMIT' is not a commit sha."
+              exit 1
+            fi
+            # A commit that is not on the named branch would let an operator
+            # promote arbitrary bytes that were never part of the milestone.
+            if ! SHA=$(gh api "repos/$GITHUB_REPOSITORY/commits/$COMMIT" --jq '.sha' 2>/dev/null); then
+              echo "::error::Commit '$COMMIT' not found in $GITHUB_REPOSITORY."
+              exit 1
+            fi
+            if [ "$(gh api "repos/$GITHUB_REPOSITORY/compare/$BRANCH...$SHA" --jq '.status')" = "diverged" ] \
+               || [ "$(gh api "repos/$GITHUB_REPOSITORY/compare/$BRANCH...$SHA" --jq '.ahead_by')" != "0" ]; then
+              echo "::error::Commit $SHA is not contained in $BRANCH. Promote a commit that is actually on the milestone branch."
+              exit 1
+            fi
+            echo "Promoting $SHA from $BRANCH"
+          fi
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Locate the verified package
+        id: locate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.resolve.outputs.sha }}
+        run: |
+          # Provenance check: artifact *names* are forgeable — any workflow
+          # in the repo can upload one called webapp-<sha>. Promote only an
+          # artifact whose producing run was the milestone pipeline building
+          # this exact commit on a milestone branch (shared, tested logic:
+          # .github/scripts/find-verified-artifact.sh). Keep the trusted list
+          # in sync with entry-workflow renames — see customization.md §2.
+          NAME="webapp-$SHA"
+          source .github/scripts/find-verified-artifact.sh
+          find_verified_artifact "$NAME" "$SHA" ".github/workflows/on-milestone.yml" "milestone/"
+          if [ -z "$FVA_RUN_ID" ]; then
+            if [ "$FVA_ARTIFACTS_FOUND" = "true" ]; then
+              echo "::error::Artifact(s) named $NAME exist, but none was produced by the milestone pipeline building $SHA on a milestone branch. Refusing to promote unverifiable bytes. Review the warnings above for which runs uploaded them (possible tampering)."
+            else
+              echo "::error::No unexpired package for $SHA — its milestone build never ran, or it passed the 90-day retention window. Push to the milestone branch to produce a fresh package, then promote again."
+            fi
+            exit 1
+          fi
+          echo "Verified package from run $FVA_RUN_ID (branch '$FVA_HEAD_BRANCH')."
+
+          # Markers from the verified run — the stamped label (what the
+          # bundle reports, and what the smoke test asserts) and the package
+          # digest (what the deploy pins). One artifact-list fetch serves
+          # both; parsing is shared, tested logic
+          # (.github/scripts/run-markers.sh).
+          source .github/scripts/run-markers.sh
+          MARKER_NAMES=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$FVA_RUN_ID/artifacts?per_page=100" \
+            --jq '.artifacts[].name')
+          LABEL=$(marker_value "$MARKER_NAMES" "$NAME.label.") || LABEL=""
+          DIGEST=$(marker_value "$MARKER_NAMES" "$NAME.sha256.") || DIGEST=""
+          if [ -z "$LABEL" ]; then
+            echo "::error::The package for $SHA carries no label marker — it predates this pipeline. Push to the milestone branch to produce a fresh package."
+            exit 1
+          fi
+          if [ -z "$DIGEST" ]; then
+            echo "::error::The package for $SHA has no digest marker — it was built but never sealed by _package.yml. Push to the milestone branch to produce a fresh package."
+            exit 1
+          fi
+          echo "Promoting $NAME.pkg — label '$LABEL', sha256 $DIGEST."
+          {
+            echo "### ⬆️ Promoting \`$LABEL\` to STG"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Commit | \`$SHA\` |"
+            echo "| Package sha256 | \`$DIGEST\` |"
+            echo "| Built by run | [$FVA_RUN_ID]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$FVA_RUN_ID) |"
+            echo ""
+            echo "No build runs in this workflow — these are the bytes DEV has been running."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "label=$LABEL" >> "$GITHUB_OUTPUT"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "run-id=$FVA_RUN_ID" >> "$GITHUB_OUTPUT"
+          echo "package-artifact=$NAME.pkg" >> "$GITHUB_OUTPUT"
+          echo "package-sha256=$DIGEST" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    needs: locate
+    permissions:
+      id-token: write
+      contents: write
+      actions: read
+    uses: ./.github/workflows/_deploy.yml
+    with:
+      environment: stg
+      build-label: ${{ needs.locate.outputs.label }}
+      package-artifact: ${{ needs.locate.outputs.package-artifact }}
+      package-sha256: ${{ needs.locate.outputs.package-sha256 }}
+      package-run-id: ${{ needs.locate.outputs.run-id }}
+      # The milestone-branch commit the package was built from — the tag must
+      # point there, not at this dispatch's ref.
+      source-sha: ${{ needs.locate.outputs.sha }}
+      # The stg tag is the prod promotion gate's proof of a green staging
+      # deploy, and the QA/UAT audit trail.
+      tag-deployment: true
+    secrets:
+      publish-profile: ${{ secrets.AZURE_PUBLISH_PROFILE_STG }}

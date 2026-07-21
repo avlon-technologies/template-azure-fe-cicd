@@ -1,0 +1,100 @@
+name: Reconcile Releases
+
+# Safety net for a known silent failure mode: the deploy-prod concurrency
+# group keeps only the newest *queued* run, so when several milestone merges
+# land in quick succession, an intermediate milestone's prod run can be
+# superseded and cancelled — leaving that milestone merged to main with no
+# prod deploy and no GitHub Release, and nobody told. This audit walks recent
+# main merges and fails loudly (plus the optional alert webhook) when a merged
+# milestone has neither a build/prod/* tag on its head nor a Release.
+
+on:
+  schedule:
+    - cron: '43 6 * * 1-5'
+  workflow_dispatch:
+
+jobs:
+  audit:
+    name: Audit merged milestones
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: main
+          # Merge history plus tags; treeless keeps the full-history
+          # checkout cheap (commit objects only).
+          fetch-depth: 0
+          filter: tree:0
+          fetch-tags: true
+
+      - name: Check recent merges for missing deploys
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          MISSING=""
+          NOW=$(date +%s)
+          while read -r SHA SUBJECT; do
+            MILESTONE=$(grep -oE 'milestone/[0-9A-Za-z.-]+' <<< "$SUBJECT" | head -1 || true)
+            [ -z "$MILESTONE" ] && continue
+            # The package (and its deployment tags) belong to the milestone
+            # branch head — the merge commit's second parent — not to the
+            # merge commit itself.
+            HEAD_SHA=$(git rev-parse -q --verify "$SHA^2" 2>/dev/null || true)
+            [ -z "$HEAD_SHA" ] && continue
+            # Grace period: the newest merge may still be deploying or
+            # waiting on the prod environment's approval gate.
+            COMMIT_TS=$(git log -1 --format=%ct "$SHA")
+            if [ $((NOW - COMMIT_TS)) -lt 7200 ]; then
+              echo "Skipping $MILESTONE (merged <2h ago — its deploy may still be in flight)."
+              continue
+            fi
+            PROD_TAG=$(git tag --points-at "$HEAD_SHA" 'build/prod/*' | head -1)
+            HAS_TAG=$([ -n "$PROD_TAG" ] && echo true || echo false)
+            LABEL=$(git tag --points-at "$HEAD_SHA" 'build/stg/*' | head -1)
+            LABEL="${LABEL#build/stg/}"
+            HAS_RELEASE=false
+            if [ -n "$LABEL" ] && gh release view "release/$LABEL" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+              HAS_RELEASE=true
+            fi
+            if [ "$HAS_TAG" = "false" ] && [ "$HAS_RELEASE" = "false" ]; then
+              # Both artifacts of a completed prod run are absent — the
+              # classic superseded-run signature.
+              MISSING="$MISSING ${LABEL:-$MILESTONE}"
+              echo "::error::$MILESTONE was merged to main ($SHA) but its head $HEAD_SHA has neither a build/prod/* tag nor a Release — its prod run was likely superseded and cancelled."
+            elif [ "$HAS_TAG" != "$HAS_RELEASE" ]; then
+              # One of the two exists: the deploy or the release job
+              # half-completed (or the milestone predates one mechanism).
+              # Surface it, but don't fail the audit.
+              echo "::warning::$MILESTONE is inconsistent: build/prod tag=$HAS_TAG, GitHub Release=$HAS_RELEASE — check that milestone's on-main run."
+            fi
+          done < <(git log --merges --first-parent -n 20 --format='%H %s' main)
+
+          if [ -n "$MISSING" ]; then
+            {
+              echo "### ⚠️ Merged but never deployed:$MISSING"
+              echo ""
+              echo "Each listed build is on \`main\` but its prod run never completed (most likely superseded by a newer merge while queued). Recover each with:"
+              echo ""
+              echo '```'
+              echo "gh workflow run on-main.yml --ref main -f label=<label>"
+              echo '```'
+              echo ""
+              echo "Then confirm its GitHub Release exists — the cancelled run never created one."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::Merged milestones with no prod deploy:$MISSING — see the run summary for recovery steps."
+            exit 1
+          fi
+          echo "All recently merged milestones have completed prod deploys."
+
+      - name: Notify audit failure
+        if: ${{ (failure() || cancelled()) && vars.DEPLOY_ALERT_WEBHOOK != '' }}
+        env:
+          WEBHOOK: ${{ vars.DEPLOY_ALERT_WEBHOOK }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          jq -n --arg text "⚠️ Release reconciliation found merged milestones with no prod deploy: $RUN_URL" '{text: $text}' \
+            | curl -fsS --max-time 10 -H 'Content-Type: application/json' -d @- "$WEBHOOK" \
+            || echo "::warning::Could not deliver the reconciliation alert to DEPLOY_ALERT_WEBHOOK."

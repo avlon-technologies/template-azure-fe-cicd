@@ -1,0 +1,113 @@
+name: PR Validation
+
+# Validates every PR targeting a milestone branch or main. The
+# "build / Build & Test" check is required by the branch rulesets before
+# merging. Nothing here deploys, and nothing here produces a promotable
+# artifact — PR builds are throwaway by design (fork PRs cannot be granted
+# the id-token permission attestation needs).
+
+on:
+  pull_request:
+    branches:
+      - milestone/**
+      - main
+
+# A new push to the PR supersedes the running build — cancel it.
+concurrency:
+  group: pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/_build.yml
+    secrets:
+      # Present only for same-repo PRs; fork PRs get an empty value and
+      # _build.yml proceeds assuming public dependencies.
+      npm-token: ${{ secrets.NPM_PACKAGES_TOKEN }}
+
+  lint-workflows:
+    name: Lint workflows
+    # actionlint statically validates every workflow: expression types,
+    # job/step wiring, runner labels, action inputs — and shellcheck on
+    # every run: block (shellcheck is preinstalled on ubuntu-latest).
+    # Pinned by version AND checksum: this runs before any review gate,
+    # so it gets the same supply-chain treatment as an action pin.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - name: Run actionlint
+        env:
+          # Warning severity and above; SC2154 excluded (step env vars are
+          # assigned by the workflow `env:` blocks shellcheck can't see).
+          SHELLCHECK_OPTS: -S warning -e SC2154
+        run: |
+          curl -fsSL -o /tmp/actionlint.tar.gz \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  /tmp/actionlint.tar.gz" | sha256sum -c
+          tar -xzf /tmp/actionlint.tar.gz -C /tmp actionlint
+          /tmp/actionlint -color
+
+      - name: Shellcheck the shared scripts
+        # actionlint only shellchecks `run:` blocks. The files under
+        # .github/scripts/ are the promotion path's trust anchors and are
+        # sourced by those blocks, so they get checked directly too.
+        env:
+          SHELLCHECK_OPTS: -S warning -e SC2154
+        run: shellcheck $SHELLCHECK_OPTS .github/scripts/*.sh
+
+  workflow-scripts:
+    name: Test workflow scripts
+    # Regression tests for the bash the workflows source — most importantly
+    # the artifact provenance check and the artifact integrity checks (the
+    # promotion path's security controls).
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - name: Run workflow-script tests
+        # Every .github/scripts/*.test.sh: provenance check, marker parsing,
+        # artifact verification, smoke-test loop, and the step scripts
+        # extracted from the workflow YAML at test time, so coverage can't
+        # drift from the real code.
+        run: |
+          FAILED=0
+          for t in .github/scripts/*.test.sh; do
+            echo "=== $t"
+            bash "$t" || FAILED=1
+          done
+          exit $FAILED
+
+  guard-main-source:
+    name: Guard main source branch
+    # main receives code only through milestone/* branches — feature work
+    # flows into a milestone and reaches prod when that milestone merges.
+    # Required check on main.
+    if: github.base_ref == 'main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Enforce milestone source
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          # The prefix alone is not enough: the milestone name becomes part
+          # of the build label, which becomes artifact names and git tags. A
+          # branch like milestone/my_feature would merge cleanly and then
+          # fail the milestone pipeline, so enforce the full shape here,
+          # before the merge.
+          if [[ "$HEAD_REF" =~ ^milestone/[0-9A-Za-z.-]+$ ]]; then
+            echo "Source branch '$HEAD_REF' is allowed into main."
+          elif [[ "$HEAD_REF" == milestone/* ]]; then
+            echo "::error::Branch '$HEAD_REF' has the right prefix but its name contains characters that cannot appear in a build label (allowed: letters, digits, '.', '-'). Rename the branch and open a new PR."
+            exit 1
+          else
+            echo "::error::PRs into main must come from a milestone/* branch, not '$HEAD_REF'. Merge your feature into a milestone branch and ship the milestone instead."
+            exit 1
+          fi
